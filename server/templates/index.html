@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<!-- Ground station dashboard. AI disclosure: drafted with help from Claude (Anthropic) and reviewed by the team. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flight Telemetry Ground Station</title>
+<!-- libraries are bundled locally so the dashboard works without internet -->
+<script src="/static/vendor/chart.umd.js"></script>
+<script src="/static/vendor/socket.io.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1218; --panel: #171b23; --line: #2a303c; --text: #e6e8ec; --muted: #8b93a3;
+    --accent: #4f8cff; --good: #3ccf8e; --warn: #f5a524; --bad: #f25f5c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 24px; border-bottom: 1px solid var(--line);
+  }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  .pill { font-size: 13px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .pill.online { color: var(--good); border-color: var(--good); }
+  .pill.offline { color: var(--bad); border-color: var(--bad); }
+  main { padding: 20px 24px; display: grid; gap: 16px; max-width: 1200px; margin: 0 auto; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .phases { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; }
+  .phase {
+    text-align: center; padding: 12px 4px; border-radius: 8px; border: 1px solid var(--line);
+    color: var(--muted); font-weight: 600; font-size: 14px; letter-spacing: 0.04em;
+  }
+  .phase.done { color: var(--text); border-color: var(--muted); }
+  .phase.active { color: #fff; background: var(--accent); border-color: var(--accent); }
+  .stats { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .stat .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+  .stat .value { font-size: 28px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+  .stat .unit { font-size: 14px; color: var(--muted); font-weight: 400; }
+  .charts { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  .chart-box { position: relative; height: 280px; }
+  .row { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; }
+  h2 { font-size: 14px; margin: 0 0 12px; color: var(--muted); font-weight: 600; }
+  #events { list-style: none; margin: 0; padding: 0; font-size: 14px; max-height: 180px; overflow-y: auto; }
+  #events li { padding: 6px 0; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; }
+  #events li span:last-child { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .controls { display: flex; flex-direction: column; gap: 10px; }
+  button {
+    font: inherit; font-weight: 600; padding: 12px; border-radius: 8px; cursor: pointer;
+    background: transparent; color: var(--text); border: 1px solid var(--warn);
+  }
+  button:hover { background: rgba(245, 165, 36, 0.12); }
+  .hint { font-size: 13px; color: var(--muted); }
+  @media (max-width: 800px) {
+    .stats { grid-template-columns: repeat(2, 1fr); }
+    .charts, .row { grid-template-columns: 1fr; }
+    .phases { grid-template-columns: repeat(3, 1fr); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>Flight Telemetry Ground Station</h1>
+  <span id="node" class="pill">Flight node: unknown</span>
+</header>
+
+<main>
+  <section class="panel phases" id="phases"></section>
+
+  <section class="panel stats">
+    <div class="stat"><div class="label">Altitude</div><div class="value"><span id="alt">0.00</span> <span class="unit">m</span></div></div>
+    <div class="stat"><div class="label">Vertical speed</div><div class="value"><span id="vz">0.00</span> <span class="unit">m/s</span></div></div>
+    <div class="stat"><div class="label">Acceleration</div><div class="value"><span id="acc">0.00</span> <span class="unit">g</span></div></div>
+    <div class="stat"><div class="label">Max altitude</div><div class="value"><span id="max">0.00</span> <span class="unit">m</span></div></div>
+    <div class="stat"><div class="label">Flight time</div><div class="value"><span id="ft">0.0</span> <span class="unit">s</span></div></div>
+  </section>
+
+  <section class="charts">
+    <div class="panel"><h2>Altitude: raw vs. filtered</h2><div class="chart-box"><canvas id="altChart"></canvas></div></div>
+    <div class="panel"><h2>Acceleration magnitude</h2><div class="chart-box"><canvas id="accChart"></canvas></div></div>
+  </section>
+
+  <section class="row">
+    <div class="panel"><h2>Flight events</h2><ul id="events"></ul></div>
+    <div class="panel controls">
+      <h2>Controls</h2>
+      <button id="reset">Reset flight</button>
+      <div class="hint">Re-zeros altitude on the ESP32, clears this flight, and starts a new log file.</div>
+    </div>
+  </section>
+</main>
+
+<script>
+const PHASES = ["PAD", "LAUNCH", "COAST", "APOGEE", "DESCENT", "LANDED"];
+const WINDOW_S = 60;             // seconds of history shown on the charts
+const $ = id => document.getElementById(id);
+
+// Phase track
+$("phases").innerHTML = PHASES.map(p => `<div class="phase" id="ph-${p}">${p}</div>`).join("");
+function showPhase(phase) {
+  const idx = PHASES.indexOf(phase);
+  PHASES.forEach((p, i) => {
+    const el = $("ph-" + p);
+    el.className = "phase" + (i < idx ? " done" : i === idx ? " active" : "");
+  });
+}
+showPhase("PAD");
+
+// Charts
+const axisColor = "#8b93a3", gridColor = "#2a303c";
+function makeChart(canvas, datasets, yLabel, yRange = {}) {
+  return new Chart(canvas, {
+    type: "line",
+    data: { datasets },
+    options: {
+      animation: false, responsive: true, maintainAspectRatio: false, parsing: false,
+      elements: { point: { radius: 0 } },
+      scales: {
+        x: { type: "linear", title: { display: true, text: "time (s)", color: axisColor },
+             ticks: { color: axisColor }, grid: { color: gridColor } },
+        y: { ...yRange, title: { display: true, text: yLabel, color: axisColor },
+             ticks: { color: axisColor }, grid: { color: gridColor } }
+      },
+      plugins: { legend: { labels: { color: "#e6e8ec" } } }
+    }
+  });
+}
+const altChart = makeChart($("altChart"), [
+  { label: "raw", data: [], borderColor: "rgba(139,147,163,0.6)", borderWidth: 1 },
+  { label: "filtered", data: [], borderColor: "#4f8cff", borderWidth: 2 }
+], "altitude (m)");
+const accChart = makeChart($("accChart"), [
+  { label: "|a|", data: [], borderColor: "#f5a524", borderWidth: 1.5 }
+], "g", { suggestedMin: 0, suggestedMax: 3 });
+
+function push(chart, i, x, y) {
+  const d = chart.data.datasets[i].data;
+  d.push({ x, y });
+  while (d.length && x - d[0].x > WINDOW_S) d.shift();
+}
+
+// Redraw at most once per animation frame, not on every packet
+let dirty = false;
+function redraw() {
+  if (dirty) { altChart.update("none"); accChart.update("none"); dirty = false; }
+  requestAnimationFrame(redraw);
+}
+requestAnimationFrame(redraw);
+
+function clearAll() {
+  [altChart, accChart].forEach(c => c.data.datasets.forEach(ds => ds.data = []));
+  $("events").innerHTML = "";
+  showPhase("PAD");
+  dirty = true;
+}
+
+// Live data
+const socket = io();
+
+socket.on("telemetry", s => {
+  $("alt").textContent = s.alt_f.toFixed(2);
+  $("vz").textContent = s.vz.toFixed(2);
+  $("acc").textContent = s.accel.toFixed(2);
+  $("max").textContent = s.max_alt.toFixed(2);
+  $("ft").textContent = s.flight_time.toFixed(1);
+  showPhase(s.phase);
+  push(altChart, 0, s.t, s.alt_raw);
+  push(altChart, 1, s.t, s.alt_f);
+  push(accChart, 0, s.t, s.accel);
+  dirty = true;
+});
+
+socket.on("phase_event", ev => {
+  const li = document.createElement("li");
+  li.innerHTML = `<span>${ev.phase}</span><span>t = ${ev.t.toFixed(2)} s · ${ev.alt.toFixed(2)} m</span>`;
+  $("events").appendChild(li);
+});
+
+socket.on("node_status", ({ status }) => {
+  const el = $("node");
+  el.textContent = "Flight node: " + status;
+  el.className = "pill " + (status === "online" ? "online" : status === "offline" ? "offline" : "");
+});
+
+socket.on("reset_done", clearAll);
+$("reset").addEventListener("click", () => socket.emit("reset"));
+</script>
+</body>
+</html>
