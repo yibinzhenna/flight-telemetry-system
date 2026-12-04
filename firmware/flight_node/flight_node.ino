@@ -68,6 +68,7 @@ void blink(int times, int ms) {
 }
 
 // Average pressure while sitting still; that becomes altitude 0.
+// Publishes packets during calibration to prevent server offline timeout.
 void calibrateGround() {
   Serial.print("Calibrating ground pressure... ");
   if (!bmeAvailable) {
@@ -75,16 +76,34 @@ void calibrateGround() {
     return;
   }
   float sum = 0;
-  int count = 0;
   for (int i = 0; i < CALIBRATION_SAMPLES; i++) {
-    sum += bme.readPressure() / 100.0f;    // Pa -> hPa
-    count++;
-    mqtt.loop();                           // keep MQTT alive during calibration
+    float pressure = bme.readPressure() / 100.0f;
+    sum += pressure;
+
+    // Publish data to keep server from marking node offline (2 s timeout)
+    float altitude = bme.readAltitude(groundPressureHPa);  // uncalibrated yet
+    float ax = 0.0f, ay = 0.0f, az = 9.81f;
+    if (mpuAvailable) {
+      sensors_event_t accel, gyro, temp;
+      mpu.getEvent(&accel, &gyro, &temp);
+      ax = accel.acceleration.x;
+      ay = accel.acceleration.y;
+      az = accel.acceleration.z;
+    }
+    JsonDocument doc;
+    doc["timestamp_ms"] = millis();
+    doc["altitude"] = serialized(String(altitude, 2));
+    doc["ax"] = serialized(String(ax, 2));
+    doc["ay"] = serialized(String(ay, 2));
+    doc["az"] = serialized(String(az, 2));
+    char buf[128];
+    size_t n = serializeJson(doc, buf, sizeof(buf));
+    mqtt.publish(TOPIC_DATA, (const uint8_t*)buf, n, false);
+
+    mqtt.loop();
     delay(SAMPLE_PERIOD_MS);
   }
-  if (count > 0) {
-    groundPressureHPa = sum / count;
-  }
+  groundPressureHPa = sum / CALIBRATION_SAMPLES;
   Serial.printf("%.2f hPa\n", groundPressureHPa);
 }
 

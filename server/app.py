@@ -46,7 +46,7 @@ lock = threading.Lock()          # MQTT callbacks and SocketIO handlers run on d
 mqtt_client = None
 log = {"file": None, "writer": None}
 node = {"status": "offline", "last_packet": 0.0}
-reset_state = {"just_reset": False}  # avoid double-reset when dashboard publishes
+reset_state = {"dashboard_reset_time": 0.0}  # ignore command echo within 1 s of dashboard reset
 
 
 def new_log():
@@ -90,10 +90,10 @@ def on_message(client, userdata, msg):
         cmd = msg.payload.decode().strip()
         if cmd == protocol.RESET_MSG:
             with lock:
-                # Skip reset if we just did it locally (dashboard reset button)
-                if reset_state["just_reset"]:
-                    reset_state["just_reset"] = False
-                    print("[server] reset command received (already reset locally)")
+                # Ignore echo if dashboard reset within last second
+                elapsed = time.time() - reset_state["dashboard_reset_time"]
+                if elapsed < 1.0:
+                    print(f"[server] reset command received (dashboard echo, {elapsed:.2f}s ago)")
                     return
                 print("[server] reset command received from MQTT")
                 processor.reset()
@@ -149,7 +149,7 @@ def on_reset():
     with lock:
         processor.reset()
         new_log()
-        reset_state["just_reset"] = True  # prevent double-reset when this message comes back
+        reset_state["dashboard_reset_time"] = time.time()  # ignore echo within 1 s
     mqtt_client.publish(protocol.TOPIC_CMD, protocol.RESET_MSG, qos=1)
     socketio.emit("reset_done")
 

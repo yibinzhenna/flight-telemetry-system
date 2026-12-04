@@ -103,6 +103,13 @@ def test_server_reset_clears_state():
     assert proc.phase == "PAD" and proc.events == []
 
 
+def test_reset_message_format():
+    # the exact reset command the dashboard and ESP32 send
+    import protocol
+    assert protocol.RESET_MSG == "reset"
+    assert protocol.TOPIC_CMD == "xinyuzou/rocket/cmd"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
