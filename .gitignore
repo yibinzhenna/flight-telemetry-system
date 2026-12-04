@@ -1,0 +1,13 @@
+# Wi-Fi password and broker address live here; never commit it
+firmware/flight_node/secrets.h
+
+# flight logs (use `git add -f` to keep a specific flight for the write-up)
+data/*.csv
+
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+venv/
+.DS_Store
+.vscode/
