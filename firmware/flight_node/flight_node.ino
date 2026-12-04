@@ -29,7 +29,13 @@
 #include <Adafruit_BME280.h>
 #include <Adafruit_MPU6050.h>
 #include <Adafruit_Sensor.h>
-#include "secrets.h"
+
+// Copy secrets.example.h to secrets.h before compiling
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #error "secrets.h not found. Copy secrets.example.h to secrets.h and fill in your Wi-Fi credentials."
+#endif
 
 // ---- settings ----------------------------------------------------------
 const uint32_t SAMPLE_PERIOD_MS = 50;      // 20 Hz
@@ -50,6 +56,8 @@ float groundPressureHPa = 1013.25f;        // set by calibrateGround()
 volatile bool resetRequested = false;
 uint32_t lastSampleMs = 0;
 char clientId[32];
+bool bmeAvailable = false;                 // true if BME280 initialized
+bool mpuAvailable = false;                 // true if MPU-6050 initialized
 
 // ---- helpers -----------------------------------------------------------
 void blink(int times, int ms) {
@@ -62,42 +70,52 @@ void blink(int times, int ms) {
 // Average pressure while sitting still; that becomes altitude 0.
 void calibrateGround() {
   Serial.print("Calibrating ground pressure... ");
+  if (!bmeAvailable) {
+    Serial.println("skipped (BME280 not available)");
+    return;
+  }
   float sum = 0;
+  int count = 0;
   for (int i = 0; i < CALIBRATION_SAMPLES; i++) {
     sum += bme.readPressure() / 100.0f;    // Pa -> hPa
+    count++;
+    mqtt.loop();                           // keep MQTT alive during calibration
     delay(SAMPLE_PERIOD_MS);
   }
-  groundPressureHPa = sum / CALIBRATION_SAMPLES;
+  if (count > 0) {
+    groundPressureHPa = sum / count;
+  }
   Serial.printf("%.2f hPa\n", groundPressureHPa);
-}
-
-void haltWithError(const char* msg) {
-  Serial.println(msg);
-  while (true) { blink(3, 100); delay(700); }  // fast triple blink = sensor error
 }
 
 void setupSensors() {
   Wire.begin(21, 22);
 
-  // The BME280 module can sit at 0x76 or 0x77 depending on the board.
-  if (!bme.begin(0x76) && !bme.begin(0x77)) {
-    haltWithError("BME280 not found. Run the i2c_scanner sketch and check wiring. "
-                  "(Chip ID 0x58 means the board is really a BMP280.)");
+  // Try BME280 at 0x76 or 0x77; continue with placeholder altitude if missing
+  if (bme.begin(0x76) || bme.begin(0x77)) {
+    bmeAvailable = true;
+    // High oversampling + the chip's IIR filter cut barometer noise a lot.
+    bme.setSampling(Adafruit_BME280::MODE_NORMAL,
+                    Adafruit_BME280::SAMPLING_X2,    // temperature
+                    Adafruit_BME280::SAMPLING_X16,   // pressure
+                    Adafruit_BME280::SAMPLING_NONE,  // humidity (unused)
+                    Adafruit_BME280::FILTER_X4,
+                    Adafruit_BME280::STANDBY_MS_0_5);
+    Serial.println("BME280 initialized");
+  } else {
+    Serial.println("BME280 not found; will publish altitude 0");
   }
-  // High oversampling + the chip's IIR filter cut barometer noise a lot.
-  bme.setSampling(Adafruit_BME280::MODE_NORMAL,
-                  Adafruit_BME280::SAMPLING_X2,    // temperature
-                  Adafruit_BME280::SAMPLING_X16,   // pressure
-                  Adafruit_BME280::SAMPLING_NONE,  // humidity (unused)
-                  Adafruit_BME280::FILTER_X4,
-                  Adafruit_BME280::STANDBY_MS_0_5);
 
-  if (!mpu.begin(0x68)) {
-    haltWithError("MPU-6050 not found. Run the i2c_scanner sketch and check wiring.");
+  // Try MPU-6050; continue with placeholder acceleration if missing
+  if (mpu.begin(0x68)) {
+    mpuAvailable = true;
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);  // just above the 10 Hz Nyquist limit
+    Serial.println("MPU-6050 initialized");
+  } else {
+    Serial.println("MPU-6050 not found; will publish placeholder acceleration");
   }
-  mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
-  mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-  mpu.setFilterBandwidth(MPU6050_BAND_21_HZ);    // just above the 10 Hz Nyquist limit of 20 Hz sampling
 }
 
 void connectWiFi() {
@@ -174,19 +192,28 @@ void loop() {
   lastSampleMs += SAMPLE_PERIOD_MS;
   if (now - lastSampleMs > SAMPLE_PERIOD_MS) lastSampleMs = now;   // fell behind: resync
 
-  // Barometric formula, relative to the pad (Adafruit's readAltitude uses it)
-  float altitude = bme.readAltitude(groundPressureHPa);
+  // Read altitude from BME280 or use 0 if unavailable
+  float altitude = 0.0f;
+  if (bmeAvailable) {
+    altitude = bme.readAltitude(groundPressureHPa);
+  }
 
-  sensors_event_t accel, gyro, temp;
-  mpu.getEvent(&accel, &gyro, &temp);
+  // Read acceleration from MPU-6050 or use placeholder (0, 0, 9.81) if unavailable
+  float ax = 0.0f, ay = 0.0f, az = 9.81f;
+  if (mpuAvailable) {
+    sensors_event_t accel, gyro, temp;
+    mpu.getEvent(&accel, &gyro, &temp);
+    ax = accel.acceleration.x;
+    ay = accel.acceleration.y;
+    az = accel.acceleration.z;
+  }
 
-  // The Adafruit driver already reports acceleration in m/s^2
   JsonDocument doc;
   doc["timestamp_ms"] = now;
   doc["altitude"] = serialized(String(altitude, 2));
-  doc["ax"] = serialized(String(accel.acceleration.x, 2));
-  doc["ay"] = serialized(String(accel.acceleration.y, 2));
-  doc["az"] = serialized(String(accel.acceleration.z, 2));
+  doc["ax"] = serialized(String(ax, 2));
+  doc["ay"] = serialized(String(ay, 2));
+  doc["az"] = serialized(String(az, 2));
 
   char buf[128];
   size_t n = serializeJson(doc, buf, sizeof(buf));

@@ -46,6 +46,7 @@ lock = threading.Lock()          # MQTT callbacks and SocketIO handlers run on d
 mqtt_client = None
 log = {"file": None, "writer": None}
 node = {"status": "offline", "last_packet": 0.0}
+reset_state = {"just_reset": False}  # avoid double-reset when dashboard publishes
 
 
 def new_log():
@@ -78,11 +79,29 @@ def watch_node():
 # ---- MQTT ----------------------------------------------------------------
 
 def on_connect(client, userdata, flags, reason_code, properties):
-    print(f"[server] MQTT connected ({reason_code}), listening on {protocol.TOPIC_DATA}")
+    print(f"[server] MQTT connected ({reason_code}), listening on {protocol.TOPIC_DATA} and {protocol.TOPIC_CMD}")
     client.subscribe(protocol.TOPIC_DATA, qos=0)
+    client.subscribe(protocol.TOPIC_CMD, qos=1)
 
 
 def on_message(client, userdata, msg):
+    # Handle reset commands on the command topic
+    if msg.topic == protocol.TOPIC_CMD:
+        cmd = msg.payload.decode().strip()
+        if cmd == protocol.RESET_MSG:
+            with lock:
+                # Skip reset if we just did it locally (dashboard reset button)
+                if reset_state["just_reset"]:
+                    reset_state["just_reset"] = False
+                    print("[server] reset command received (already reset locally)")
+                    return
+                print("[server] reset command received from MQTT")
+                processor.reset()
+                new_log()
+            socketio.emit("reset_done")
+        return
+
+    # Handle telemetry data on the data topic
     try:
         pkt = protocol.parse_packet(msg.payload)
     except ValueError as e:
@@ -130,6 +149,7 @@ def on_reset():
     with lock:
         processor.reset()
         new_log()
+        reset_state["just_reset"] = True  # prevent double-reset when this message comes back
     mqtt_client.publish(protocol.TOPIC_CMD, protocol.RESET_MSG, qos=1)
     socketio.emit("reset_done")
 

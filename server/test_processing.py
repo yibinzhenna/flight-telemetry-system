@@ -83,6 +83,26 @@ def test_flight_survives_the_wire_format():
     assert [e["phase"] for e in proc.events] == ["LAUNCH", "COAST", "APOGEE", "DESCENT", "LANDED"]
 
 
+def test_placeholder_values_parse_correctly():
+    # ESP32 with no sensors should send altitude 0 and acceleration (0, 0, 9.81)
+    pkt = protocol.parse_packet(b'{"timestamp_ms": 1000, "altitude": 0.00, "ax": 0.00, "ay": 0.00, "az": 9.81}')
+    assert pkt["t"] == 1000 and pkt["alt"] == 0.0
+    assert abs(pkt["ax"]) < 0.001 and abs(pkt["ay"]) < 0.001
+    assert abs(pkt["az"] - 1.0) < 0.001  # 9.81 m/s^2 ≈ 1 g
+
+
+def test_server_reset_clears_state():
+    # processor should return to PAD with no events after reset
+    proc = FlightProcessor()
+    for i, (alt, ax, ay, az) in enumerate(simulate_flight("rocket", seed=5)):
+        proc.update({"t": i * 50, "alt": alt, "ax": ax, "ay": ay, "az": az})
+        if proc.phase == "COAST":
+            break
+    assert proc.phase == "COAST" and len(proc.events) > 0
+    proc.reset()
+    assert proc.phase == "PAD" and proc.events == []
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
