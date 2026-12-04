@@ -46,6 +46,7 @@ lock = threading.Lock()          # MQTT callbacks and SocketIO handlers run on d
 mqtt_client = None
 log = {"file": None, "writer": None}
 node = {"status": "offline", "last_packet": 0.0}
+reset_state = {"dashboard_reset_time": 0.0}  # ignore command echo within 1 s of dashboard reset
 
 
 def new_log():
@@ -78,11 +79,29 @@ def watch_node():
 # ---- MQTT ----------------------------------------------------------------
 
 def on_connect(client, userdata, flags, reason_code, properties):
-    print(f"[server] MQTT connected ({reason_code}), listening on {protocol.TOPIC_DATA}")
+    print(f"[server] MQTT connected ({reason_code}), listening on {protocol.TOPIC_DATA} and {protocol.TOPIC_CMD}")
     client.subscribe(protocol.TOPIC_DATA, qos=0)
+    client.subscribe(protocol.TOPIC_CMD, qos=1)
 
 
 def on_message(client, userdata, msg):
+    # Handle reset commands on the command topic
+    if msg.topic == protocol.TOPIC_CMD:
+        cmd = msg.payload.decode(errors="replace").strip()
+        if cmd == protocol.RESET_MSG:
+            with lock:
+                # Ignore echo if dashboard reset within last second
+                elapsed = time.time() - reset_state["dashboard_reset_time"]
+                if elapsed < 1.0:
+                    print(f"[server] reset command received (dashboard echo, {elapsed:.2f}s ago)")
+                    return
+                print("[server] reset command received from MQTT")
+                processor.reset()
+                new_log()
+            socketio.emit("reset_done")
+        return
+
+    # Handle telemetry data on the data topic
     try:
         pkt = protocol.parse_packet(msg.payload)
     except ValueError as e:
@@ -130,6 +149,7 @@ def on_reset():
     with lock:
         processor.reset()
         new_log()
+        reset_state["dashboard_reset_time"] = time.time()  # ignore echo within 1 s
     mqtt_client.publish(protocol.TOPIC_CMD, protocol.RESET_MSG, qos=1)
     socketio.emit("reset_done")
 
