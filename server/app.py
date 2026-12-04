@@ -1,14 +1,19 @@
 """
 Ground station server.
 
-- Subscribes to rocket/telemetry (MQTT) and runs every packet through
+- Subscribes to the ESP32's data topic (MQTT) and runs every packet through
   FlightProcessor (filtering, vertical speed, phase detection).
 - Pushes results to the browser dashboard over WebSockets (Flask-SocketIO)
-  and republishes them on rocket/state.
+  and republishes them on the state topic.
 - Logs every packet to data/flight_<timestamp>.csv for offline tuning.
-- Forwards the dashboard's Reset button to the ESP32 on rocket/cmd.
+- Forwards the dashboard's Reset button to the ESP32 on the command topic.
+- Shows the flight node as online while packets keep arriving.
 
-    python app.py --broker localhost      then open http://localhost:5000
+Topics, broker and data format are defined in protocol.py.
+
+    python app.py                       # uses the broker in protocol.py
+    python app.py --broker localhost    # e.g. local Mosquitto
+    then open http://localhost:5000
 
 AI disclosure: drafted with help from Claude (Anthropic) and reviewed by the team.
 """
@@ -19,21 +24,19 @@ import json
 import os
 import threading
 import time
+import uuid
 from datetime import datetime
 
 import paho.mqtt.client as mqtt
 from flask import Flask, render_template
 from flask_socketio import SocketIO, emit
 
+import protocol
 from processing import FlightProcessor
-
-TOPIC_TELEMETRY = "rocket/telemetry"
-TOPIC_CMD = "rocket/cmd"
-TOPIC_STATE = "rocket/state"
-TOPIC_STATUS = "rocket/status"
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data")
 CSV_FIELDS = ["t", "alt_raw", "alt_f", "vz", "ax", "ay", "az", "accel", "phase"]
+OFFLINE_AFTER_S = 2.0            # no packets for this long = flight node offline
 
 app = Flask(__name__)
 socketio = SocketIO(app, async_mode="threading")
@@ -42,7 +45,7 @@ processor = FlightProcessor()
 lock = threading.Lock()          # MQTT callbacks and SocketIO handlers run on different threads
 mqtt_client = None
 log = {"file": None, "writer": None}
-node_status = {"value": "unknown", "last_packet": 0.0}
+node = {"status": "offline", "last_packet": 0.0}
 
 
 def new_log():
@@ -57,25 +60,37 @@ def new_log():
     print(f"[server] logging to {path}")
 
 
+def set_node_status(status):
+    if node["status"] != status:
+        node["status"] = status
+        print(f"[server] flight node {status}")
+        socketio.emit("node_status", {"status": status})
+
+
+def watch_node():
+    """Background thread: mark the node offline when packets stop arriving."""
+    while True:
+        if time.time() - node["last_packet"] > OFFLINE_AFTER_S:
+            set_node_status("offline")
+        time.sleep(0.5)
+
+
 # ---- MQTT ----------------------------------------------------------------
 
 def on_connect(client, userdata, flags, reason_code, properties):
-    print(f"[server] MQTT connected ({reason_code})")
-    client.subscribe([(TOPIC_TELEMETRY, 0), (TOPIC_STATUS, 1)])
+    print(f"[server] MQTT connected ({reason_code}), listening on {protocol.TOPIC_DATA}")
+    client.subscribe(protocol.TOPIC_DATA, qos=0)
 
 
 def on_message(client, userdata, msg):
-    if msg.topic == TOPIC_STATUS:
-        node_status["value"] = msg.payload.decode()
-        socketio.emit("node_status", {"status": node_status["value"]})
+    try:
+        pkt = protocol.parse_packet(msg.payload)
+    except ValueError as e:
+        print(f"[server] ignored {msg.payload[:80]!r}: {e}")
         return
 
-    try:
-        pkt = json.loads(msg.payload)
-        pkt = {k: float(pkt[k]) for k in ("t", "alt", "ax", "ay", "az")}
-    except (ValueError, KeyError, TypeError):
-        print(f"[server] bad packet ignored: {msg.payload[:80]!r}")
-        return
+    node["last_packet"] = time.time()
+    set_node_status("online")
 
     with lock:
         n_events = len(processor.events)
@@ -83,14 +98,13 @@ def on_message(client, userdata, msg):
         new_events = processor.events[n_events:]
         if log["writer"]:
             log["writer"].writerow({**{k: state[k] for k in ("t", "alt_raw", "alt_f", "vz", "accel", "phase")},
-                                    "ax": pkt["ax"], "ay": pkt["ay"], "az": pkt["az"]})
+                                    "ax": round(pkt["ax"], 4), "ay": round(pkt["ay"], 4), "az": round(pkt["az"], 4)})
 
-    node_status["last_packet"] = time.time()
     socketio.emit("telemetry", state)
     for ev in new_events:
         print(f"[server] phase -> {ev['phase']} at t={ev['t']}s, alt={ev['alt']} m")
         socketio.emit("phase_event", ev)
-    client.publish(TOPIC_STATE, json.dumps({k: state[k] for k in ("phase", "alt_f", "vz", "max_alt")}))
+    client.publish(protocol.TOPIC_STATE, json.dumps({k: state[k] for k in ("phase", "alt_f", "vz", "max_alt")}))
 
 
 # ---- Dashboard -----------------------------------------------------------
@@ -103,7 +117,7 @@ def index():
 @socketio.on("connect")
 def on_browser_connect():
     # give a newly opened page (only that page) the current status and this flight's events
-    emit("node_status", {"status": node_status["value"]})
+    emit("node_status", {"status": node["status"]})
     with lock:
         events = list(processor.events)
     for ev in events:
@@ -116,24 +130,28 @@ def on_reset():
     with lock:
         processor.reset()
         new_log()
-    mqtt_client.publish(TOPIC_CMD, "reset", qos=1)
+    mqtt_client.publish(protocol.TOPIC_CMD, protocol.RESET_MSG, qos=1)
     socketio.emit("reset_done")
 
 
 def main():
     global mqtt_client
     ap = argparse.ArgumentParser(description="Rocket telemetry ground station")
-    ap.add_argument("--broker", default="localhost", help="MQTT broker host")
-    ap.add_argument("--mqtt-port", type=int, default=1883)
+    ap.add_argument("--broker", default=protocol.BROKER, help="MQTT broker host")
+    ap.add_argument("--mqtt-port", type=int, default=protocol.PORT)
     ap.add_argument("--port", type=int, default=5000, help="dashboard port")
     args = ap.parse_args()
 
     new_log()
-    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="ground-station")
+    # unique client ID: on a public broker, a duplicate ID kicks the other client off
+    mqtt_client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                              client_id=f"ground-station-{uuid.uuid4().hex[:8]}")
     mqtt_client.on_connect = on_connect
     mqtt_client.on_message = on_message
+    print(f"[server] connecting to MQTT broker {args.broker}:{args.mqtt_port}")
     mqtt_client.connect(args.broker, args.mqtt_port)
-    mqtt_client.loop_start()           # MQTT runs on its own background thread
+    mqtt_client.loop_start()           # MQTT runs on its own background thread (auto-reconnects)
+    threading.Thread(target=watch_node, daemon=True).start()
 
     print(f"[server] dashboard at http://localhost:{args.port}")
     try:

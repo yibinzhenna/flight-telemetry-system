@@ -6,6 +6,7 @@ Offline tests for the phase detector, using simulated flights (no MQTT needed).
 AI disclosure: drafted with help from Claude (Anthropic) and reviewed by the team.
 """
 
+import protocol
 from fake_flight import simulate_flight, RATE_HZ
 from processing import FlightProcessor
 
@@ -59,6 +60,27 @@ def test_reset_and_reboot_return_to_pad():
     proc, _ = run("rocket", 0)
     proc.update({"t": 0, "alt": 0, "ax": 0, "ay": 0, "az": 1})   # clock went backwards
     assert proc.phase == "PAD"
+
+
+def test_parses_the_esp32_packet_format():
+    # the exact example message from the firmware
+    pkt = protocol.parse_packet(b'{"timestamp_ms": 41257, "altitude": 2.50, "ax": 0.12, "ay": 0.05, "az": 9.81}')
+    assert pkt["t"] == 41257 and pkt["alt"] == 2.5
+    assert abs(pkt["az"] - 1.0) < 0.001                      # 9.81 m/s^2 is about 1 g
+    for bad in (b"not json", b'{"altitude": 1}', b'{"timestamp_ms": "x", "altitude": 1, "ax": 0, "ay": 0, "az": 9.8}'):
+        try:
+            protocol.parse_packet(bad)
+            assert False, bad
+        except ValueError:
+            pass
+
+
+def test_flight_survives_the_wire_format():
+    # simulator -> ESP32 JSON (m/s^2, rounded) -> parser -> processor
+    proc = FlightProcessor()
+    for i, (alt, ax, ay, az) in enumerate(simulate_flight("rocket", seed=7)):
+        proc.update(protocol.parse_packet(protocol.make_packet(i * 50, alt, ax, ay, az)))
+    assert [e["phase"] for e in proc.events] == ["LAUNCH", "COAST", "APOGEE", "DESCENT", "LANDED"]
 
 
 if __name__ == "__main__":

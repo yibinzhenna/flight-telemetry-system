@@ -1,9 +1,9 @@
 """
 Fake ESP32 flight node.
 
-Generates realistic simulated flights and publishes them to MQTT exactly like
-the real firmware does, so the server and dashboard can be developed and
-demoed without hardware. It also listens for the "reset" command.
+Generates realistic simulated flights and publishes them to MQTT in exactly
+the ESP32's format (see protocol.py), so the server and dashboard can be
+developed and demoed without hardware. It also listens for the reset command.
 
     python fake_flight.py                      # one rocket flight, then idle on the pad
     python fake_flight.py --loop               # repeat flights forever
@@ -13,9 +13,11 @@ AI disclosure: drafted with help from Claude (Anthropic) and reviewed by the tea
 """
 
 import argparse
-import json
 import random
 import time
+import uuid
+
+import protocol
 
 G = 9.81
 RATE_HZ = 20
@@ -86,8 +88,8 @@ def main():
     import paho.mqtt.client as mqtt
 
     ap = argparse.ArgumentParser(description="Simulated ESP32 flight node")
-    ap.add_argument("--broker", default="localhost")
-    ap.add_argument("--port", type=int, default=1883)
+    ap.add_argument("--broker", default=protocol.BROKER)
+    ap.add_argument("--port", type=int, default=protocol.PORT)
     ap.add_argument("--profile", choices=["rocket", "elevator"], default="rocket")
     ap.add_argument("--loop", action="store_true", help="repeat flights forever")
     args = ap.parse_args()
@@ -96,16 +98,15 @@ def main():
 
     def on_connect(client, userdata, flags, reason_code, properties):
         print(f"[fake] connected to {args.broker}:{args.port}")
-        client.subscribe("rocket/cmd", qos=1)
-        client.publish("rocket/status", "online", qos=1, retain=True)
+        client.subscribe(protocol.TOPIC_CMD, qos=1)
 
     def on_message(client, userdata, msg):
-        if msg.payload.decode().strip() == "reset":
+        if msg.payload.decode().strip() == protocol.RESET_MSG:
             print("[fake] reset received: restarting from the pad")
             state["reset"] = True
 
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="fake-flight-node")
-    client.will_set("rocket/status", "offline", qos=1, retain=True)
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                         client_id=f"fake-flight-node-{uuid.uuid4().hex[:8]}")
     client.on_connect = on_connect
     client.on_message = on_message
     client.connect(args.broker, args.port)
@@ -120,9 +121,7 @@ def main():
                     state["reset"] = False
                     break
                 t_ms = int((time.monotonic() - start) * 1000)
-                pkt = {"t": t_ms, "alt": round(alt, 3), "ax": round(ax, 3),
-                       "ay": round(ay, 3), "az": round(az, 3)}
-                client.publish("rocket/telemetry", json.dumps(pkt), qos=0)
+                client.publish(protocol.TOPIC_DATA, protocol.make_packet(t_ms, alt, ax, ay, az), qos=0)
                 time.sleep(DT)
             if not args.loop:
                 # sit on the pad sending ground readings until a reset or Ctrl-C
@@ -130,15 +129,13 @@ def main():
                 rng = random.Random()
                 while not state["reset"]:
                     t_ms = int((time.monotonic() - start) * 1000)
-                    pkt = {"t": t_ms, "alt": round(rng.gauss(0, 0.15), 3),
-                           "ax": 0.0, "ay": 0.0, "az": 1.0}
-                    client.publish("rocket/telemetry", json.dumps(pkt), qos=0)
+                    client.publish(protocol.TOPIC_DATA,
+                                   protocol.make_packet(t_ms, rng.gauss(0, 0.15), 0.0, 0.0, 1.0), qos=0)
                     time.sleep(DT)
                 state["reset"] = False
     except KeyboardInterrupt:
         pass
     finally:
-        client.publish("rocket/status", "offline", qos=1, retain=True)
         client.loop_stop()
         client.disconnect()
 

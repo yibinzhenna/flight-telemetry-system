@@ -3,14 +3,13 @@
  *
  * Reads a BME280 barometer and an MPU-6050 accelerometer over I2C at 20 Hz,
  * converts pressure to altitude above the launch pad, and publishes JSON
- * packets to the MQTT topic rocket/telemetry:
+ * packets to the MQTT data topic (format agreed with the team, see server/protocol.py):
  *
- *     {"t":12345,"alt":3.42,"ax":0.02,"ay":-0.01,"az":1.01}
- *     t = ms since boot, alt = m above pad, a* = acceleration in g
+ *     {"timestamp_ms":41257,"altitude":2.50,"ax":0.12,"ay":0.05,"az":9.81}
+ *     timestamp_ms = ms since boot, altitude = m above pad, a* = m/s^2
  *
- * Listens on rocket/cmd for "reset": re-measures ground pressure (altitude = 0)
- * and blinks the onboard LED. Publishes "online"/"offline" on rocket/status
- * (offline is the MQTT Last Will, sent by the broker if the board drops).
+ * Listens on the command topic for "reset": re-measures ground pressure
+ * (altitude = 0) and blinks the onboard LED.
  *
  * Wiring (both sensors share the I2C bus):
  *     VCC -> 3V3   GND -> GND   SDA -> GPIO 21   SCL -> GPIO 22
@@ -36,11 +35,10 @@
 const uint32_t SAMPLE_PERIOD_MS = 50;      // 20 Hz
 const int      CALIBRATION_SAMPLES = 40;   // ~2 s of pressure readings
 const int      LED_PIN = 2;                // onboard LED on most ESP32 dev boards
-const float    G = 9.80665f;               // m/s^2 per g
 
-const char* TOPIC_TELEMETRY = "rocket/telemetry";
-const char* TOPIC_CMD       = "rocket/cmd";
-const char* TOPIC_STATUS    = "rocket/status";
+const char* TOPIC_DATA = "xinyuzou/rocket/data";
+const char* TOPIC_CMD  = "xinyuzou/rocket/cmd";
+const char* RESET_MSG  = "reset";
 
 // ---- globals -----------------------------------------------------------
 Adafruit_BME280 bme;
@@ -119,16 +117,14 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
   msg.trim();
   Serial.printf("Command on %s: %s\n", topic, msg.c_str());
-  if (msg == "reset") resetRequested = true;   // handled in loop(), not inside the callback
+  if (msg == RESET_MSG) resetRequested = true;   // handled in loop(), not inside the callback
 }
 
 void connectMqtt() {
   while (!mqtt.connected()) {
     Serial.printf("Connecting to MQTT broker %s:%d... ", MQTT_BROKER, MQTT_PORT);
-    // Last Will: the broker publishes "offline" for us if we drop off.
-    if (mqtt.connect(clientId, TOPIC_STATUS, 1, true, "offline")) {
+    if (mqtt.connect(clientId)) {
       Serial.println("connected");
-      mqtt.publish(TOPIC_STATUS, "online", true);
       mqtt.subscribe(TOPIC_CMD, 1);
     } else {
       Serial.printf("failed (state %d), retrying in 2 s\n", mqtt.state());
@@ -184,14 +180,15 @@ void loop() {
   sensors_event_t accel, gyro, temp;
   mpu.getEvent(&accel, &gyro, &temp);
 
+  // The Adafruit driver already reports acceleration in m/s^2
   JsonDocument doc;
-  doc["t"]   = now;
-  doc["alt"] = serialized(String(altitude, 3));
-  doc["ax"]  = serialized(String(accel.acceleration.x / G, 3));
-  doc["ay"]  = serialized(String(accel.acceleration.y / G, 3));
-  doc["az"]  = serialized(String(accel.acceleration.z / G, 3));
+  doc["timestamp_ms"] = now;
+  doc["altitude"] = serialized(String(altitude, 2));
+  doc["ax"] = serialized(String(accel.acceleration.x, 2));
+  doc["ay"] = serialized(String(accel.acceleration.y, 2));
+  doc["az"] = serialized(String(accel.acceleration.z, 2));
 
   char buf[128];
   size_t n = serializeJson(doc, buf, sizeof(buf));
-  mqtt.publish(TOPIC_TELEMETRY, (const uint8_t*)buf, n, false);
+  mqtt.publish(TOPIC_DATA, (const uint8_t*)buf, n, false);
 }

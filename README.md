@@ -13,7 +13,7 @@ live and can send a reset command back to the ESP32.
  ┌──────────────────────────┐   Wi-Fi    ┌──────────────────────────────────────────────┐
  │ BME280 + MPU-6050 (I2C)  │   MQTT     │ Mosquitto ──► app.py ──► dashboard (browser) │
  │ flight_node.ino  ────────┼──────────► │   broker     processing.py    Reset button   │
- │  rocket/telemetry  ◄─────┼─────────── │ ◄──────────── rocket/cmd ◄───────┘           │
+ │  .../rocket/data   ◄─────┼─────────── │ ◄──────────── .../rocket/cmd ◄───┘           │
  └──────────────────────────┘            └──────────────────────────────────────────────┘
 ```
 
@@ -23,6 +23,7 @@ live and can send a reset command back to the ESP32.
 | --- | --- |
 | `firmware/flight_node/` | ESP32 firmware (C++, Arduino): sensors → MQTT, handles reset |
 | `firmware/i2c_scanner/` | Wiring check: lists I2C devices and the barometer's chip ID |
+| `server/protocol.py` | **The MQTT contract**: broker, topics, packet format (change settings here) |
 | `server/processing.py` | Signal processing: EMA filter, vertical speed, phase state machine |
 | `server/app.py` | Ground station: MQTT subscriber, CSV logger, Flask-SocketIO dashboard server |
 | `server/templates/index.html` | Dashboard (Chart.js, bundled in `server/static/vendor/`) |
@@ -33,12 +34,17 @@ live and can send a reset command back to the ESP32.
 
 ## MQTT topics
 
+Broker for development: `broker.hivemq.com:1883` (public). For the demo: local Mosquitto.
+All of this is defined once in `server/protocol.py`.
+
 | Topic | Direction | Payload |
 | --- | --- | --- |
-| `rocket/telemetry` | ESP32 → server | `{"t":12345,"alt":3.42,"ax":0.02,"ay":-0.01,"az":1.01}` (ms, m, g) |
-| `rocket/cmd` | dashboard → ESP32 | `reset` (QoS 1) |
-| `rocket/status` | ESP32 → server | `online` / `offline` (retained; `offline` is the MQTT Last Will) |
-| `rocket/state` | server → anyone | `{"phase":"COAST","alt_f":3.1,"vz":1.8,"max_alt":3.4}` |
+| `xinyuzou/rocket/data` | ESP32 → server, 20 Hz | `{"timestamp_ms": 41257, "altitude": 2.50, "ax": 0.12, "ay": 0.05, "az": 9.81}` (ms, m, m/s²) |
+| `xinyuzou/rocket/cmd` | dashboard → ESP32 | `reset` (QoS 1) |
+| `xinyuzou/rocket/state` | server → anyone | `{"phase":"COAST","alt_f":3.1,"vz":1.8,"max_alt":3.4}` |
+
+The server converts acceleration to g internally (9.81 m/s² ≈ 1 g). The dashboard shows the
+flight node as online while packets arrive and offline after 2 s of silence.
 
 ## How to run
 
@@ -52,13 +58,15 @@ live and can send a reset command back to the ESP32.
 
 ### 2. Try it without hardware (simulated flight)
 
-Three terminals, from the repo root:
+On the public HiveMQ broker (default, needs internet), two terminals:
 
 ```bash
-mosquitto -c mosquitto.conf -v              # 1: broker
-cd server && python app.py                  # 2: ground station → open http://localhost:5000
-cd server && python fake_flight.py          # 3: simulated rocket flight
+cd server && python app.py                  # 1: ground station → open http://localhost:5000
+cd server && python fake_flight.py          # 2: simulated rocket flight
 ```
+
+On a local broker instead, add `--broker localhost` to both and run `mosquitto -c mosquitto.conf -v`
+in a third terminal.
 
 `fake_flight.py --profile elevator` simulates a slow climb, and `--loop` repeats flights.
 Press **Reset flight** on the dashboard to fly again.
@@ -68,11 +76,12 @@ Press **Reset flight** on the dashboard to fly again.
 1. Wire both sensors: VCC → 3V3, GND → GND, SDA → GPIO 21, SCL → GPIO 22.
    Power them from **3V3, not 5V**, so the ESP32's pins never see 5 V.
 2. Flash `firmware/i2c_scanner` and open Serial Monitor (115200). You should see `0x68` and `0x76` or `0x77`.
-3. Copy `firmware/flight_node/secrets.example.h` to `secrets.h` and fill in Wi-Fi and the
-   laptop's IP address (macOS `ipconfig getifaddr en0`, Windows `ipconfig`).
+3. Copy `firmware/flight_node/secrets.example.h` to `secrets.h` and fill in Wi-Fi. Keep
+   `broker.hivemq.com` for now; for the local broker, put the laptop's IP address
+   (macOS `ipconfig getifaddr en0`, Windows `ipconfig`).
 4. Flash `firmware/flight_node`. Serial Monitor should show calibration, then "connected".
-5. Start the broker and `python app.py` as above (skip `fake_flight.py`). The dashboard's
-   status pill turns green when the ESP32 is online.
+5. Run `python app.py` (add `--broker localhost` if using Mosquitto). The dashboard's
+   status pill turns green when packets from the ESP32 arrive.
 
 **Network tips:** the ESP32 only joins **2.4 GHz** networks with a plain password. USC Wi-Fi
 (enterprise login, devices isolated from each other) won't work, so use a phone hotspot with both the
