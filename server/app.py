@@ -87,7 +87,7 @@ def on_connect(client, userdata, flags, reason_code, properties):
 def on_message(client, userdata, msg):
     # Handle reset commands on the command topic
     if msg.topic == protocol.TOPIC_CMD:
-        cmd = msg.payload.decode().strip()
+        cmd = msg.payload.decode(errors="replace").strip()
         if cmd == protocol.RESET_MSG:
             with lock:
                 # Ignore echo if dashboard reset within last second

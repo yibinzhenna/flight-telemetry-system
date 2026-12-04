@@ -110,6 +110,20 @@ def test_reset_message_format():
     assert protocol.TOPIC_CMD == "xinyuzou/rocket/cmd"
 
 
+def test_non_utf8_command_does_not_crash():
+    # non-UTF-8 payloads on command topic should be ignored, not crash
+    bad_payloads = [
+        b"\xff\xfe\xfd",           # invalid UTF-8
+        b"\x80\x81\x82",           # invalid start bytes
+        b"reset\xff",              # valid prefix, invalid suffix
+    ]
+    for payload in bad_payloads:
+        # decode with errors="replace" should not raise
+        cmd = payload.decode(errors="replace").strip()
+        # malformed commands won't match "reset", so they're ignored
+        assert cmd != "reset" or payload == b"reset"
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

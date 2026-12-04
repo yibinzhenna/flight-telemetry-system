@@ -81,7 +81,7 @@ void calibrateGround() {
     sum += pressure;
 
     // Publish data to keep server from marking node offline (2 s timeout)
-    float altitude = bme.readAltitude(groundPressureHPa);  // uncalibrated yet
+    // Use altitude 0.00 during calibration to avoid jump when new ground applied
     float ax = 0.0f, ay = 0.0f, az = 9.81f;
     if (mpuAvailable) {
       sensors_event_t accel, gyro, temp;
@@ -92,7 +92,7 @@ void calibrateGround() {
     }
     JsonDocument doc;
     doc["timestamp_ms"] = millis();
-    doc["altitude"] = serialized(String(altitude, 2));
+    doc["altitude"] = serialized(String(0.0f, 2));
     doc["ax"] = serialized(String(ax, 2));
     doc["ay"] = serialized(String(ay, 2));
     doc["az"] = serialized(String(az, 2));
